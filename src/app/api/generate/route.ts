@@ -5,9 +5,32 @@ import { generateRequestSchema } from "@/lib/generation/schema";
 import { buildPrompt } from "@/lib/generation/prompt-builder";
 import { RATIO_SIZE_MAP } from "@/lib/generation/options";
 
+// --- 混元 API 配置 ---
+const HUNYUAN_API_KEY = process.env.HUNYUAN_API_KEY;
+const SUBMIT_URL = "https://api.cloudai.tencent.com/v1/aiart/submit";
+const QUERY_URL = "https://api.cloudai.tencent.com/v1/aiart/query";
+const POLL_INTERVAL_MS = 2000; // 轮询间隔2秒
+const MAX_RETRIES = 30; // 最长等待时间 = 2秒 * 30 = 60秒
+
+// --- 统一的请求头构造器 ---
+function getHeaders() {
+  return {
+    Authorization: `Bearer ${HUNYUAN_API_KEY}`,
+    "Content-Type": "application/json",
+  };
+}
+
 export async function POST(request: Request) {
+  // 1. 参数校验：检查 API Key
+  if (!HUNYUAN_API_KEY) {
+    return NextResponse.json(
+      { error: "服务器配置错误：缺少 HUNYUAN_API_KEY" },
+      { status: 500 }
+    );
+  }
+
   try {
-    // 1. 检查登录
+    // 2. 检查登录
     const supabase = await createServerSupabase();
     const {
       data: { user },
@@ -17,7 +40,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "请先登录" }, { status: 401 });
     }
 
-    // 2. Zod 校验参数
+    // 3. Zod 校验参数
     const body = await request.json();
     const parsed = generateRequestSchema.safeParse(body);
 
@@ -30,7 +53,7 @@ export async function POST(request: Request) {
 
     const input = parsed.data;
 
-    // 3. 检查积分
+    // 4. 检查积分
     const serviceClient = createServiceClient();
     const { data: profile } = await serviceClient
       .from("profiles")
@@ -45,7 +68,7 @@ export async function POST(request: Request) {
       );
     }
 
-    // 4. 检查每日上限
+    // 5. 检查每日上限
     const todayStart = new Date();
     todayStart.setHours(0, 0, 0, 0);
 
@@ -62,52 +85,77 @@ export async function POST(request: Request) {
       );
     }
 
-    // 5. 组装英文 prompt
+    // 6. 组装英文 prompt
     const assembledPrompt = buildPrompt(input);
 
-    // 6. 获取像素尺寸
-    const size = RATIO_SIZE_MAP[input.ratio] ?? "1024x1024";
-    const [width, height] = size.split("x").map(Number);
+    // 7. 获取像素尺寸（混元 API 用冒号格式）
+    const size = (RATIO_SIZE_MAP[input.ratio] ?? "1024x1024").replace("x", ":");
 
-    // 7. 调用混元 API
-    let imageBase64: string;
+    // 8. 调用混元 API 生成图片
+    let hunyuanImageUrl: string;
     try {
-      const hunyuanResponse = await fetch(
-        `${process.env.HUNYUAN_BASE_URL}/images/generations`,
-        {
+      // 8a. 提交图像生成任务
+      const submitRes = await fetch(SUBMIT_URL, {
+        method: "POST",
+        headers: getHeaders(),
+        body: JSON.stringify({
+          model: "HY-Image-V3.0",
+          prompt: assembledPrompt,
+          size,
+        }),
+      });
+
+      if (!submitRes.ok) {
+        const errorText = await submitRes.text();
+        console.error("提交混元任务失败:", submitRes.status, errorText);
+        throw new Error(`混元提交失败: ${submitRes.status}`);
+      }
+
+      const submitData = await submitRes.json();
+      // 处理旧接口响应格式
+      const jobId = submitData.job_id || submitData.JobId;
+      if (!jobId) {
+        console.error("混元响应缺少 job_id:", submitData);
+        throw new Error("图像服务返回无效响应");
+      }
+
+      // 8b. 轮询查询任务结果
+      let retries = 0;
+      hunyuanImageUrl = "";
+
+      while (!hunyuanImageUrl && retries < MAX_RETRIES) {
+        await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+
+        const queryRes = await fetch(QUERY_URL, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${process.env.HUNYUAN_API_KEY}`,
-          },
-          body: JSON.stringify({
-            model: "hunyuan-image",
-            prompt: assembledPrompt,
-            size: `${width}x${height}`,
-            n: 1,
-          }),
+          headers: getHeaders(),
+          body: JSON.stringify({ job_id: jobId }),
+        });
+
+        if (!queryRes.ok) {
+          console.warn(`查询尝试 ${retries + 1} 失败: ${queryRes.status}`);
+          retries++;
+          continue;
         }
-      );
 
-      if (!hunyuanResponse.ok) {
-        const errText = await hunyuanResponse.text();
-        throw new Error(`混元 API 错误: ${hunyuanResponse.status} ${errText}`);
+        const result = await queryRes.json();
+        const status = result.status || result.JobStatusCode;
+
+        if (status === "succeeded" || status === "5") {
+          // 任务成功：处理不同 API 版本的响应路径
+          hunyuanImageUrl = result.data?.[0]?.url || result.ResultImage?.[0] || "";
+          break;
+        } else if (status === "failed" || status === "4") {
+          // 任务失败
+          console.error("混元生成失败:", result);
+          throw new Error("图像生成失败");
+        }
+        // 任务还在处理中，继续循环
+        retries++;
       }
 
-      const hunyuanData = await hunyuanResponse.json();
-      const imageData = hunyuanData.data?.[0];
-      if (!imageData) {
-        throw new Error("混元 API 返回数据为空");
-      }
-
-      if (imageData.b64_json) {
-        imageBase64 = imageData.b64_json;
-      } else if (imageData.url) {
-        const imageRes = await fetch(imageData.url);
-        const buffer = await imageRes.arrayBuffer();
-        imageBase64 = Buffer.from(buffer).toString("base64");
-      } else {
-        throw new Error("混元 API 返回无图片数据");
+      if (!hunyuanImageUrl) {
+        throw new Error("生成超时，请重试");
       }
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : "未知错误";
@@ -133,8 +181,9 @@ export async function POST(request: Request) {
       );
     }
 
-    // 8. 上传图片到 Supabase Storage
-    const imageBuffer = Buffer.from(imageBase64, "base64");
+    // 9. 从混元返回的 URL 下载图片 → 上传到 Supabase Storage
+    const imageRes = await fetch(hunyuanImageUrl);
+    const imageBuffer = Buffer.from(await imageRes.arrayBuffer());
     const fileName = `${user.id}/${Date.now()}.png`;
 
     const { error: uploadError } = await serviceClient.storage
@@ -167,14 +216,14 @@ export async function POST(request: Request) {
       );
     }
 
-    // 9. 签发 signed URL
+    // 10. 签发 signed URL（有效期 7 天）
     const { data: signedData } = await serviceClient.storage
       .from("generated-images")
       .createSignedUrl(fileName, 60 * 60 * 24 * 7);
 
-    const imageUrl = signedData?.signedUrl ?? "";
+    const signedUrl = signedData?.signedUrl ?? "";
 
-    // 10. 写入 generations
+    // 11. 写入 generations 表
     const { data: generation } = await serviceClient
       .from("generations")
       .insert({
@@ -189,14 +238,14 @@ export async function POST(request: Request) {
         subject: input.subject,
         extra_requirements: input.extra_requirements ?? "",
         assembled_prompt: assembledPrompt,
-        image_url: imageUrl,
+        image_url: signedUrl,
         image_path: fileName,
         status: "success",
       })
       .select("id")
       .single();
 
-    // 11. 扣积分
+    // 12. 扣积分（混元失败或上传失败均不扣积分）
     const { error: creditError } = await serviceClient.rpc("deduct_credit", {
       p_user_id: user.id,
       p_amount: -1,
@@ -208,10 +257,10 @@ export async function POST(request: Request) {
       console.error("扣分失败:", creditError);
     }
 
-    // 12. 返回结果
+    // 13. 返回结果
     return NextResponse.json({
       success: true,
-      image_url: imageUrl,
+      image_url: signedUrl,
       assembled_prompt: assembledPrompt,
       generation_id: generation?.id,
     });
